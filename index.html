@@ -240,7 +240,7 @@
     <div class="menu">
       <button class="btn" id="exportBtn">⬇︎ Backup speichern (.json)</button>
       <button class="btn" id="importBtn">⬆︎ Backup laden (ersetzt aktuelle Daten)</button>
-      <button class="btn" id="csvBtn">📄 Als Tabelle exportieren (.csv für Excel)</button>
+      <button class="btn" id="xlsxBtn">📊 Als Excel exportieren (mit Diagrammen)</button>
       <button class="btn" id="demoBtn">✨ Beispieldaten laden</button>
       <button class="btn danger" id="wipeBtn">🗑 Alle Daten löschen</button>
     </div>
@@ -493,11 +493,20 @@
     $('#lastBackup').textContent = m.lastBackup ? `Letztes Backup: ${new Date(m.lastBackup).toLocaleDateString('de-DE')}` : 'Noch kein Backup gespeichert.';
   }
   $('#menuBtn').addEventListener('click', () => { updateBackupHint(); menu.showModal(); });
-  function download(name, content, type) {
+  // Auf dem Handy über das Teilen-Menü (z. B. „In Dateien sichern“ oder WhatsApp), sonst normaler Download
+  async function download(name, content, type) {
+    const blob = new Blob([content], { type });
+    if (matchMedia('(pointer: coarse)').matches && navigator.canShare) {
+      const file = new File([blob], name, { type });
+      if (navigator.canShare({ files: [file] })) {
+        try { await navigator.share({ files: [file], title: name }); return; }
+        catch (e) { if (e.name === 'AbortError') return; }
+      }
+    }
     const a = document.createElement('a');
-    a.href = URL.createObjectURL(new Blob([content], { type }));
+    a.href = URL.createObjectURL(blob);
     a.download = name; document.body.appendChild(a); a.click();
-    setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 500);
+    setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
   }
   const today = () => new Date().toISOString().slice(0, 10);
   $('#exportBtn').addEventListener('click', () => {
@@ -517,12 +526,184 @@
       save(); menu.close(); toast('Backup geladen');
     } catch { alert('Die Datei konnte nicht gelesen werden. Ist es ein Fixkosten-Backup (.json)?'); }
   });
-  $('#csvBtn').addEventListener('click', () => {
-    const num = (n) => n.toFixed(2).replace('.', ',');
-    const q = (s) => `"${String(s ?? '').replace(/"/g, '""')}"`;
-    const head = ['Art', 'Bezeichnung', 'Kategorie', 'Betrag', 'Turnus', 'Pro Monat', 'Pro Jahr', 'Abbuchungstag', 'Konto', 'Vertragsende', 'Aktiv', 'Notiz'];
-    const rows = items.map(i => [i.type === 'in' ? 'Einnahme' : 'Ausgabe', i.name, i.category, num(i.amount), FREQ_LABEL[i.freq], num(monthly(i)), num(monthly(i) * 12), i.day || '', i.account, i.contractEnd, i.active !== false ? 'ja' : 'nein', i.note].map(q).join(';'));
-    download(`fixkosten-${today()}.csv`, '﻿' + [head.map(q).join(';'), ...rows].join('\r\n'), 'text/csv;charset=utf-8');
+  // ---------- Excel-Export (.xlsx mit Übersicht + Diagrammen) ----------
+  const CRC_T = (() => { const t = new Uint32Array(256); for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; t[n] = c >>> 0; } return t; })();
+  const crc32 = (b) => { let c = 0xFFFFFFFF; for (let i = 0; i < b.length; i++) c = CRC_T[(c ^ b[i]) & 255] ^ (c >>> 8); return (c ^ 0xFFFFFFFF) >>> 0; };
+  function zip(files) { // files: [[name, string]] -> Uint8Array (unkomprimiert)
+    const enc = new TextEncoder(), parts = [], central = [];
+    const d = new Date(), dosTime = (d.getHours() << 11) | (d.getMinutes() << 5) | (d.getSeconds() >> 1), dosDate = ((d.getFullYear() - 1980) << 9) | ((d.getMonth() + 1) << 5) | d.getDate();
+    let offset = 0;
+    for (const [name, content] of files) {
+      const nb = enc.encode(name), data = enc.encode(content), crc = crc32(data);
+      const h = new DataView(new ArrayBuffer(30));
+      h.setUint32(0, 0x04034b50, true); h.setUint16(4, 20, true); h.setUint16(6, 0x0800, true); h.setUint16(8, 0, true);
+      h.setUint16(10, dosTime, true); h.setUint16(12, dosDate, true); h.setUint32(14, crc, true);
+      h.setUint32(18, data.length, true); h.setUint32(22, data.length, true); h.setUint16(26, nb.length, true); h.setUint16(28, 0, true);
+      parts.push(new Uint8Array(h.buffer), nb, data);
+      const c = new DataView(new ArrayBuffer(46));
+      c.setUint32(0, 0x02014b50, true); c.setUint16(4, 20, true); c.setUint16(6, 20, true); c.setUint16(8, 0x0800, true); c.setUint16(10, 0, true);
+      c.setUint16(12, dosTime, true); c.setUint16(14, dosDate, true); c.setUint32(16, crc, true); c.setUint32(20, data.length, true); c.setUint32(24, data.length, true);
+      c.setUint16(28, nb.length, true); c.setUint32(42, offset, true);
+      central.push(new Uint8Array(c.buffer), nb);
+      offset += 30 + nb.length + data.length;
+    }
+    const cdSize = central.reduce((s, p) => s + p.length, 0);
+    const e = new DataView(new ArrayBuffer(22));
+    e.setUint32(0, 0x06054b50, true); e.setUint16(8, files.length, true); e.setUint16(10, files.length, true); e.setUint32(12, cdSize, true); e.setUint32(16, offset, true);
+    const all = [...parts, ...central, new Uint8Array(e.buffer)], out = new Uint8Array(all.reduce((s, p) => s + p.length, 0));
+    let p = 0; for (const a of all) { out.set(a, p); p += a.length; }
+    return out;
+  }
+
+  function buildXlsx() {
+    const X = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+    const S = (r, t, s = 0) => `<c r="${r}" t="inlineStr"${s ? ` s="${s}"` : ''}><is><t xml:space="preserve">${X(t)}</t></is></c>`;
+    const N = (r, v, s = 0) => `<c r="${r}"${s ? ` s="${s}"` : ''}><v>${v}</v></c>`;
+    const F = (r, f, v, s = 0) => typeof v === 'string'
+      ? `<c r="${r}" t="str"${s ? ` s="${s}"` : ''}><f>${X(f)}</f><v>${X(v)}</v></c>`
+      : `<c r="${r}"${s ? ` s="${s}"` : ''}><f>${X(f)}</f><v>${+v.toFixed(6)}</v></c>`;
+    const R = (r, cells, ht) => `<row r="${r}"${ht ? ` ht="${ht}" customHeight="1"` : ''}>${cells.join('')}</row>`;
+    const NS = 'xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"';
+    const C_NS = 'xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"';
+    const MAX = 500;
+    const rng = (col) => `Posten!$${col}$2:$${col}$${MAX}`;
+    const isSave = (c) => /spar|vorsorge|invest|etf|rente/i.test(c || '');
+
+    // --- Tab "Posten" ---
+    const sorted = [...items].sort((a, b) => (a.type === b.type ? 0 : a.type === 'in' ? -1 : 1) || monthly(b) - monthly(a));
+    const heads = [['A', 'Art', 6], ['B', 'Bezeichnung', 6], ['C', 'Kategorie', 6], ['D', 'Betrag', 7], ['E', 'Alle … Monate', 13], ['F', 'Pro Monat', 7], ['G', 'Pro Jahr', 7], ['H', 'Abbuchungstag', 13], ['I', 'Aktiv', 13], ['J', 'Konto', 6], ['K', 'Notiz', 6]];
+    let rows = [R(1, heads.map(([c, t, s]) => S(c + '1', t, s)), 22)];
+    sorted.forEach((i, k) => {
+      const r = k + 2, m = monthly(i);
+      rows.push(R(r, [
+        S('A' + r, i.type === 'in' ? 'Einnahme' : 'Ausgabe'), S('B' + r, i.name), S('C' + r, i.category || 'Sonstiges'),
+        N('D' + r, i.amount, 3), N('E' + r, i.freq || 1, 11),
+        F('F' + r, `IF(D${r}="","",IFERROR(D${r}/E${r},""))`, m, 3), F('G' + r, `IF(F${r}="","",F${r}*12)`, m * 12, 3),
+        i.day ? N('H' + r, i.day, 11) : '', S('I' + r, i.active !== false ? 'ja' : 'nein', 11), i.account ? S('J' + r, i.account) : '', i.note ? S('K' + r, i.note) : '',
+      ]));
+    });
+    for (let r = sorted.length + 2; r <= 100; r++) rows.push(R(r, [F('F' + r, `IF(D${r}="","",IFERROR(D${r}/E${r},""))`, '', 3), F('G' + r, `IF(F${r}="","",F${r}*12)`, '', 3)]));
+    const lastRow = Math.max(2, sorted.length + 1);
+    const sheetPosten = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet ${NS}><sheetPr><tabColor rgb="FF3F8A76"/><pageSetUpPr fitToPage="1"/></sheetPr><sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews><sheetFormatPr defaultRowHeight="15"/>
+<cols><col min="1" max="1" width="11" customWidth="1"/><col min="2" max="2" width="32" customWidth="1"/><col min="3" max="3" width="20" customWidth="1"/><col min="4" max="4" width="13" customWidth="1"/><col min="5" max="5" width="14" customWidth="1"/><col min="6" max="7" width="13" customWidth="1"/><col min="8" max="8" width="15" customWidth="1"/><col min="9" max="9" width="8" customWidth="1"/><col min="10" max="10" width="16" customWidth="1"/><col min="11" max="11" width="60" customWidth="1"/></cols>
+<sheetData>${rows.join('')}</sheetData><autoFilter ref="A1:K${lastRow}"/><pageMargins left="0.5" right="0.5" top="0.6" bottom="0.6" header="0.3" footer="0.3"/><pageSetup paperSize="9" orientation="landscape" fitToWidth="1" fitToHeight="0"/></worksheet>`;
+
+    // --- Werte für Übersicht (Cache, falls das Programm Formeln nicht neu rechnet) ---
+    const act = items.filter(i => i.active !== false);
+    const inc = act.filter(i => i.type === 'in').reduce((s, i) => s + monthly(i), 0);
+    const out = act.filter(i => i.type === 'out').reduce((s, i) => s + monthly(i), 0);
+    const byCat = {};
+    act.filter(i => i.type === 'out').forEach(i => { const c = i.category || 'Sonstiges'; byCat[c] = (byCat[c] || 0) + monthly(i); });
+    let cats = Object.entries(byCat).sort((a, b) => b[1] - a[1]);
+    if (!cats.length) cats = [['–', 0]];
+    const saveCats = cats.filter(([c]) => isSave(c));
+    const saving = saveCats.reduce((s, [, v]) => s + v, 0);
+    const sumOut = (extra) => `SUMIFS(${rng('F')},${rng('A')},"Ausgabe",${rng('I')},"ja"${extra || ''})`;
+    const stand = new Date().toLocaleDateString('de-DE');
+
+    let o = [];
+    o.push(R(1, [S('A1', 'Fixkosten – Übersicht', 2)], 30));
+    o.push(R(2, [S('A2', `Stand: ${stand} · Beträge im Tab „Posten“ ändern, dann rechnet alles automatisch neu.`, 8)]));
+    o.push(R(4, [S('A4', 'Überblick', 6), S('B4', 'pro Monat', 7), S('C4', 'pro Jahr', 7)], 20));
+    o.push(R(5, [S('A5', 'Einnahmen'), F('B5', `SUMIFS(${rng('F')},${rng('A')},"Einnahme",${rng('I')},"ja")`, inc, 3), F('C5', 'B5*12', inc * 12, 3)]));
+    o.push(R(6, [S('A6', 'Fixkosten'), F('B6', sumOut(), out, 3), F('C6', 'B6*12', out * 12, 3)]));
+    o.push(R(7, [S('A7', 'Bleibt übrig', 10), F('B7', 'B5-B6', inc - out, 9), F('C7', 'C5-C6', (inc - out) * 12, 9)], 20));
+    o.push(R(8, [S('A8', 'Fixkostenquote (Anteil am Einkommen)'), F('B8', 'IF(B5>0,B6/B5,0)', inc > 0 ? out / inc : 0, 5)]));
+    o.push(R(10, [S('A10', 'Wohin geht dein Einkommen?', 6), S('B10', 'pro Monat', 7), S('C10', 'Anteil', 7)], 20));
+    const saveF = saveCats.length ? saveCats.map(([c]) => sumOut(`,${rng('C')},"${c.replace(/"/g, '""')}"`)).join('+') : '0';
+    const pie = [['Fixkosten (ohne Sparen)', 'B6-B12', out - saving], ['Sparen & Vorsorge', saveF, saving], ['Frei verfügbar', 'MAX(0,B5-B6)', Math.max(0, inc - out)]];
+    pie.forEach(([label, f, v], k) => { const r = 11 + k; o.push(R(r, [S('A' + r, label), F('B' + r, f, v, 3), F('C' + r, `IF($B$5>0,B${r}/$B$5,0)`, inc > 0 ? v / inc : 0, 12)])); });
+    o.push(R(15, [S('A15', 'Fixkosten nach Kategorie', 6), S('B15', 'pro Monat', 7), S('C15', 'pro Jahr', 7), S('D15', 'Anteil', 7)], 20));
+    cats.forEach(([c, v], k) => {
+      const r = 16 + k;
+      o.push(R(r, [S('A' + r, c), F('B' + r, sumOut(`,${rng('C')},"${c.replace(/"/g, '""')}"`), v, 3), F('C' + r, `B${r}*12`, v * 12, 3), F('D' + r, `IF($B$6>0,B${r}/$B$6,0)`, out > 0 ? v / out : 0, 12)]));
+    });
+    const catEnd = 15 + cats.length;
+    o.push(R(catEnd + 1, [S('A' + (catEnd + 1), 'Summe', 1), F('B' + (catEnd + 1), `SUM(B16:B${catEnd})`, out, 4), F('C' + (catEnd + 1), `SUM(C16:C${catEnd})`, out * 12, 4)]));
+    const sheetUeb = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet ${NS}><sheetPr><tabColor rgb="FFC9683D"/><pageSetUpPr fitToPage="1"/></sheetPr><sheetViews><sheetView workbookViewId="0" showGridLines="0" tabSelected="1"/></sheetViews><sheetFormatPr defaultRowHeight="15"/>
+<cols><col min="1" max="1" width="36" customWidth="1"/><col min="2" max="3" width="14" customWidth="1"/><col min="4" max="4" width="10" customWidth="1"/><col min="5" max="5" width="3" customWidth="1"/><col min="6" max="13" width="10" customWidth="1"/></cols>
+<sheetData>${o.join('')}</sheetData><pageMargins left="0.5" right="0.5" top="0.6" bottom="0.6" header="0.3" footer="0.3"/><pageSetup paperSize="9" orientation="landscape" fitToWidth="1" fitToHeight="1"/><drawing r:id="rId1"/></worksheet>`;
+
+    // --- Diagramme ---
+    const strCache = (arr) => `<c:strCache><c:ptCount val="${arr.length}"/>${arr.map((t, k) => `<c:pt idx="${k}"><c:v>${X(t)}</c:v></c:pt>`).join('')}</c:strCache>`;
+    const numCache = (arr) => `<c:numCache><c:formatCode>General</c:formatCode><c:ptCount val="${arr.length}"/>${arr.map((v, k) => `<c:pt idx="${k}"><c:v>${+v.toFixed(2)}</c:v></c:pt>`).join('')}</c:numCache>`;
+    const title = (t) => `<c:title><c:tx><c:rich><a:bodyPr/><a:p><a:pPr><a:defRPr sz="1300" b="1"/></a:pPr><a:r><a:rPr lang="de-DE" sz="1300" b="1"/><a:t>${X(t)}</a:t></a:r></a:p></c:rich></c:tx><c:overlay val="0"/></c:title><c:autoTitleDeleted val="0"/>`;
+    const noBorder = '<c:spPr><a:solidFill><a:srgbClr val="FFFFFF"/></a:solidFill><a:ln><a:noFill/></a:ln></c:spPr>';
+    const pieColors = ['C9683D', '3F8A76', 'E6DAC5'];
+    const chart1 = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<c:chartSpace ${C_NS}><c:roundedCorners val="0"/><c:chart>${title('Wohin geht dein Einkommen?')}<c:plotArea><c:layout/><c:pieChart><c:varyColors val="1"/>
+<c:ser><c:idx val="0"/><c:order val="0"/><c:tx><c:v>pro Monat</c:v></c:tx>
+${pieColors.map((col, k) => `<c:dPt><c:idx val="${k}"/><c:bubble3D val="0"/><c:spPr><a:solidFill><a:srgbClr val="${col}"/></a:solidFill><a:ln w="19050"><a:solidFill><a:srgbClr val="FFFFFF"/></a:solidFill></a:ln></c:spPr></c:dPt>`).join('')}
+<c:dLbls><c:numFmt formatCode="0%" sourceLinked="0"/><c:spPr><a:noFill/><a:ln><a:noFill/></a:ln></c:spPr><c:txPr><a:bodyPr/><a:lstStyle/><a:p><a:pPr><a:defRPr sz="1100" b="1"/></a:pPr><a:endParaRPr lang="de-DE"/></a:p></c:txPr><c:dLblPos val="bestFit"/><c:showLegendKey val="0"/><c:showVal val="0"/><c:showCatName val="0"/><c:showSerName val="0"/><c:showPercent val="1"/><c:showBubbleSize val="0"/><c:showLeaderLines val="1"/></c:dLbls>
+<c:cat><c:strRef><c:f>'Übersicht'!$A$11:$A$13</c:f>${strCache(pie.map(p => p[0]))}</c:strRef></c:cat>
+<c:val><c:numRef><c:f>'Übersicht'!$B$11:$B$13</c:f>${numCache(pie.map(p => p[2]))}</c:numRef></c:val></c:ser>
+<c:firstSliceAng val="0"/></c:pieChart></c:plotArea><c:legend><c:legendPos val="b"/><c:overlay val="0"/></c:legend><c:plotVisOnly val="1"/><c:dispBlanksAs val="gap"/></c:chart>${noBorder}</c:chartSpace>`;
+    const chart2 = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<c:chartSpace ${C_NS}><c:roundedCorners val="0"/><c:chart>${title('Fixkosten nach Kategorie (pro Monat)')}<c:plotArea><c:layout/><c:barChart><c:barDir val="bar"/><c:grouping val="clustered"/><c:varyColors val="0"/>
+<c:ser><c:idx val="0"/><c:order val="0"/><c:tx><c:v>pro Monat</c:v></c:tx><c:spPr><a:solidFill><a:srgbClr val="C9683D"/></a:solidFill></c:spPr><c:invertIfNegative val="0"/>
+<c:dLbls><c:numFmt formatCode="#,##0 &quot;€&quot;" sourceLinked="0"/><c:spPr><a:noFill/><a:ln><a:noFill/></a:ln></c:spPr><c:txPr><a:bodyPr/><a:lstStyle/><a:p><a:pPr><a:defRPr sz="1000"/></a:pPr><a:endParaRPr lang="de-DE"/></a:p></c:txPr><c:dLblPos val="outEnd"/><c:showLegendKey val="0"/><c:showVal val="1"/><c:showCatName val="0"/><c:showSerName val="0"/><c:showPercent val="0"/><c:showBubbleSize val="0"/></c:dLbls>
+<c:cat><c:strRef><c:f>'Übersicht'!$A$16:$A$${catEnd}</c:f>${strCache(cats.map(c => c[0]))}</c:strRef></c:cat>
+<c:val><c:numRef><c:f>'Übersicht'!$B$16:$B$${catEnd}</c:f>${numCache(cats.map(c => c[1]))}</c:numRef></c:val></c:ser>
+<c:gapWidth val="50"/><c:axId val="5001"/><c:axId val="5002"/></c:barChart>
+<c:catAx><c:axId val="5001"/><c:scaling><c:orientation val="maxMin"/></c:scaling><c:delete val="0"/><c:axPos val="l"/><c:numFmt formatCode="General" sourceLinked="0"/><c:majorTickMark val="none"/><c:minorTickMark val="none"/><c:tickLblPos val="nextTo"/><c:spPr><a:ln><a:solidFill><a:srgbClr val="BFBFBF"/></a:solidFill></a:ln></c:spPr><c:crossAx val="5002"/><c:crosses val="autoZero"/><c:auto val="1"/><c:lblAlgn val="ctr"/><c:lblOffset val="100"/><c:noMultiLvlLbl val="0"/></c:catAx>
+<c:valAx><c:axId val="5002"/><c:scaling><c:orientation val="minMax"/></c:scaling><c:delete val="1"/><c:axPos val="t"/><c:numFmt formatCode="#,##0" sourceLinked="0"/><c:majorTickMark val="none"/><c:minorTickMark val="none"/><c:tickLblPos val="nextTo"/><c:crossAx val="5001"/><c:crosses val="autoZero"/><c:crossBetween val="between"/></c:valAx>
+</c:plotArea><c:plotVisOnly val="1"/><c:dispBlanksAs val="gap"/></c:chart>${noBorder}</c:chartSpace>`;
+    const anchor = (id, c1, r1, c2, r2) => `<xdr:twoCellAnchor editAs="oneCell"><xdr:from><xdr:col>${c1}</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>${r1}</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from><xdr:to><xdr:col>${c2}</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>${r2}</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to><xdr:graphicFrame macro=""><xdr:nvGraphicFramePr><xdr:cNvPr id="${id + 1}" name="Diagramm ${id}"/><xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr><xdr:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/></xdr:xfrm><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/chart"><c:chart xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" r:id="rId${id}"/></a:graphicData></a:graphic></xdr:graphicFrame><xdr:clientData/></xdr:twoCellAnchor>`;
+    const barEnd = 21 + Math.max(14, Math.round(cats.length * 1.8 + 5));
+    const drawing = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">${anchor(1, 5, 3, 13, 20)}${anchor(2, 5, 21, 13, barEnd)}</xdr:wsDr>`;
+
+    const styles = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><numFmts count="1"><numFmt numFmtId="164" formatCode="#,##0.00\\ &quot;€&quot;"/></numFmts>
+<fonts count="4"><font><sz val="11"/><color rgb="FF2E2822"/><name val="Calibri"/><family val="2"/></font><font><b/><sz val="11"/><color rgb="FF2E2822"/><name val="Calibri"/><family val="2"/></font><font><b/><sz val="18"/><color rgb="FFB85A32"/><name val="Calibri"/><family val="2"/></font><font><i/><sz val="10"/><color rgb="FF7A6E60"/><name val="Calibri"/><family val="2"/></font></fonts>
+<fills count="4"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill><fill><patternFill patternType="solid"><fgColor rgb="FFF5EFE4"/><bgColor indexed="64"/></patternFill></fill><fill><patternFill patternType="solid"><fgColor rgb="FFE3F1EC"/><bgColor indexed="64"/></patternFill></fill></fills>
+<borders count="2"><border><left/><right/><top/><bottom/><diagonal/></border><border><left/><right/><top/><bottom style="medium"><color rgb="FFC9683D"/></bottom><diagonal/></border></borders>
+<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>
+<cellXfs count="14">
+<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>
+<xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1"/>
+<xf numFmtId="0" fontId="2" fillId="0" borderId="0" xfId="0" applyFont="1"><alignment vertical="center"/></xf>
+<xf numFmtId="164" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>
+<xf numFmtId="164" fontId="1" fillId="0" borderId="0" xfId="0" applyNumberFormat="1" applyFont="1"/>
+<xf numFmtId="9" fontId="1" fillId="0" borderId="0" xfId="0" applyNumberFormat="1" applyFont="1"/>
+<xf numFmtId="0" fontId="1" fillId="2" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment vertical="center"/></xf>
+<xf numFmtId="0" fontId="1" fillId="2" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="right" vertical="center"/></xf>
+<xf numFmtId="0" fontId="3" fillId="0" borderId="0" xfId="0" applyFont="1"/>
+<xf numFmtId="164" fontId="1" fillId="3" borderId="0" xfId="0" applyNumberFormat="1" applyFont="1" applyFill="1" applyAlignment="1"><alignment vertical="center"/></xf>
+<xf numFmtId="0" fontId="1" fillId="3" borderId="0" xfId="0" applyFont="1" applyFill="1" applyAlignment="1"><alignment vertical="center"/></xf>
+<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0" applyAlignment="1"><alignment horizontal="center"/></xf>
+<xf numFmtId="9" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>
+<xf numFmtId="0" fontId="1" fillId="2" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>
+</cellXfs><cellStyles count="1"><cellStyle name="Standard" xfId="0" builtinId="0"/></cellStyles></styleSheet>`;
+
+    const ct = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
+    const files = [
+      ['[Content_Types].xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/worksheets/sheet2.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/><Override PartName="/xl/drawings/drawing1.xml" ContentType="application/vnd.openxmlformats-officedocument.drawing+xml"/><Override PartName="/xl/charts/chart1.xml" ContentType="application/vnd.openxmlformats-officedocument.drawingml.chart+xml"/><Override PartName="/xl/charts/chart2.xml" ContentType="application/vnd.openxmlformats-officedocument.drawingml.chart+xml"/></Types>`],
+      ['_rels/.rels', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="${ct}/officeDocument" Target="xl/workbook.xml"/></Relationships>`],
+      ['xl/workbook.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<workbook ${NS}><bookViews><workbookView activeTab="0"/></bookViews><sheets><sheet name="Übersicht" sheetId="1" r:id="rId1"/><sheet name="Posten" sheetId="2" r:id="rId2"/></sheets><definedNames><definedName name="_xlnm._FilterDatabase" localSheetId="1" hidden="1">Posten!$A$1:$K$${lastRow}</definedName></definedNames><calcPr calcId="191029" fullCalcOnLoad="1"/></workbook>`],
+      ['xl/_rels/workbook.xml.rels', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="${ct}/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="${ct}/worksheet" Target="worksheets/sheet2.xml"/><Relationship Id="rId3" Type="${ct}/styles" Target="styles.xml"/></Relationships>`],
+      ['xl/styles.xml', styles],
+      ['xl/worksheets/sheet1.xml', sheetUeb],
+      ['xl/worksheets/sheet2.xml', sheetPosten],
+      ['xl/worksheets/_rels/sheet1.xml.rels', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="${ct}/drawing" Target="../drawings/drawing1.xml"/></Relationships>`],
+      ['xl/drawings/drawing1.xml', drawing],
+      ['xl/drawings/_rels/drawing1.xml.rels', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="${ct}/chart" Target="../charts/chart1.xml"/><Relationship Id="rId2" Type="${ct}/chart" Target="../charts/chart2.xml"/></Relationships>`],
+      ['xl/charts/chart1.xml', chart1],
+      ['xl/charts/chart2.xml', chart2],
+    ];
+    return zip(files);
+  }
+  $('#xlsxBtn').addEventListener('click', () => {
+    if (!items.length) { toast('Noch keine Posten zum Exportieren'); return; }
+    download(`fixkosten-${today()}.xlsx`, buildXlsx(), 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
   });
   $('#demoBtn').addEventListener('click', () => {
     if (items.length && !confirm('Beispieldaten laden? Deine aktuellen Posten werden ersetzt. (Tipp: vorher ein Backup speichern.)')) return;
